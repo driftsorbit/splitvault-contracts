@@ -293,6 +293,86 @@ fn test_dashboard_only_records_registered_split_calls() {
 }
 
 #[test]
+fn test_split_settlement_reports_creator_and_amount_to_dashboard() {
+    use dashboard::{DashboardContract, DashboardContractClient};
+    use soroban_sdk::TryFromVal;
+
+    let (env, split_id, token_id) = setup();
+    let admin = init_with_admin(&env, &split_id, &token_id);
+    let dashboard_id = env.register(DashboardContract, ());
+    let dashboard = DashboardContractClient::new(&env, &dashboard_id);
+    dashboard.initialize(&admin, &split_id);
+    let c = client(&env, &split_id);
+    c.set_dashboard_contract(&admin, &dashboard_id);
+
+    env.ledger().set_timestamp(1_000);
+
+    let creator = Address::generate(&env);
+    let payer = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    assert_ne!(creator, payer);
+    assert_ne!(creator, recipient);
+    assert_ne!(payer, recipient);
+
+    let payout_amount = 1_250_i128;
+    StellarAssetClient::new(&env, &token_id).mint(&payer, &payout_amount);
+
+    let recipients = soroban_sdk::vec![&env, recipient.clone()];
+    let amounts = soroban_sdk::vec![&env, payout_amount];
+    let id = c.create_invoice(
+        &creator,
+        &recipients,
+        &amounts,
+        &token_id,
+        &5_000,
+        &default_options(&env),
+    );
+
+    let after_create = dashboard.get_creator_dashboard(&creator);
+    assert_eq!(after_create.invoice_count, 1);
+    assert_eq!(after_create.total_volume, payout_amount);
+    assert_eq!(after_create.released_count, 0);
+    assert_eq!(after_create.released_volume, 0);
+
+    c.pay(&payer, &id, &payout_amount, &0_u64, &false, &false, &None);
+
+    let invoice = c.get_invoice(&id);
+    assert_eq!(invoice.status, InvoiceStatus::Released);
+    assert_eq!(
+        token_client(&env, &token_id).balance(&recipient),
+        payout_amount
+    );
+
+    let has_release_event = env.events().all().events().iter().any(|event| {
+        if let soroban_sdk::xdr::ContractEventBody::V0(body) = &event.body {
+            if body.topics.len() == 3 {
+                let t0 = Symbol::try_from_val(&env, &body.topics[0]).ok();
+                let t1 = Symbol::try_from_val(&env, &body.topics[1]).ok();
+                let t2 = u64::try_from_val(&env, &body.topics[2]).ok();
+                return t0 == Some(symbol_short!("split"))
+                    && t1 == Some(symbol_short!("released"))
+                    && t2 == Some(id);
+            }
+        }
+        false
+    });
+    assert!(has_release_event, "expected split release event");
+
+    let after_release = dashboard.get_creator_dashboard(&creator);
+    assert_eq!(after_release.invoice_count, after_create.invoice_count);
+    assert_eq!(after_release.total_volume, after_create.total_volume);
+    assert_eq!(after_release.released_count, 1);
+    assert_eq!(after_release.released_volume, payout_amount);
+
+    let payer_stats = dashboard.get_creator_dashboard(&payer);
+    assert_eq!(payer_stats.released_count, 0);
+    assert_eq!(payer_stats.released_volume, 0);
+    let recipient_stats = dashboard.get_creator_dashboard(&recipient);
+    assert_eq!(recipient_stats.released_count, 0);
+    assert_eq!(recipient_stats.released_volume, 0);
+}
+
+#[test]
 fn test_pay_and_auto_release() {
     let (env, contract_id, token_id) = setup_initialized();
     let c = client(&env, &contract_id);
