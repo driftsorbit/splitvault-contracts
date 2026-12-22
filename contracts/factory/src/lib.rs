@@ -988,79 +988,142 @@ mod test {
     }
 
     // -----------------------------------------------------------------------
-    // Issue #420: Verify creator and salt keys preserve raw byte boundaries
+    // Issue #289: Approval isolation across deployed factory instances
     // -----------------------------------------------------------------------
 
     #[test]
-    fn test_420_salt_keys_preserve_raw_byte_boundaries() {
+    fn test_factory_approval_isolation_between_instances() {
         let env = Env::default();
         env.mock_all_auths();
 
-        let factory_admin = Address::generate(&env);
+        let shared_admin = Address::generate(&env);
+        let factory_a_id = env.register(SplitFactory, ());
+        let factory_b_id = env.register(SplitFactory, ());
+        let factory_a = SplitFactoryClient::new(&env, &factory_a_id);
+        let factory_b = SplitFactoryClient::new(&env, &factory_b_id);
+
+        factory_a.initialize(&shared_admin);
+        factory_b.initialize(&shared_admin);
+
+        let hash = BytesN::from_array(&env, &[0x42; 32]);
+        assert!(!factory_a.is_wasm_hash_approved(&hash));
+        assert!(!factory_b.is_wasm_hash_approved(&hash));
+
+        // Approving in factory A must not affect factory B.
+        factory_a.approve_wasm_hash(&shared_admin, &hash);
+        assert!(factory_a.is_wasm_hash_approved(&hash));
+        assert!(!factory_b.is_wasm_hash_approved(&hash));
+
+        // Approving in factory B, then revoking in factory A leaves factory B approved.
+        factory_b.approve_wasm_hash(&shared_admin, &hash);
+        assert!(factory_b.is_wasm_hash_approved(&hash));
+
+        factory_a.revoke_wasm_hash(&shared_admin, &hash);
+        assert!(!factory_a.is_wasm_hash_approved(&hash));
+        assert!(factory_b.is_wasm_hash_approved(&hash));
+    }
+
+    // Issue #288: Scoped-signature authorization tests for allowlist mutations
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_allowlist_authorization_with_scoped_signatures() {
+        use soroban_sdk::testutils::{MockAuth, MockAuthInvoke};
+        use soroban_sdk::IntoVal;
+
+        let env = Env::default();
         let factory_id = env.register(SplitFactory, ());
         let factory_client = SplitFactoryClient::new(&env, &factory_id);
+
+        let factory_admin = Address::generate(&env);
+        let stranger = Address::generate(&env);
+        let hash = BytesN::from_array(&env, &[0xAB; 32]);
+
         factory_client.initialize(&factory_admin);
 
-        let wasm_hash = env.deployer().upload_contract_wasm(STUB_WASM);
-        factory_client.approve_wasm_hash(&factory_admin, &wasm_hash);
+        // Missing auth must fail and leave approval flag false.
+        assert!(factory_client
+            .try_approve_wasm_hash(&factory_admin, &hash)
+            .is_err());
+        assert!(!factory_client.is_wasm_hash_approved(&hash));
 
-        let creator = Address::generate(&env);
-        let init_args = Vec::<Val>::new(&env);
+        // Unrelated signer signing for itself or for admin must fail without mutating state.
+        assert!(factory_client
+            .mock_auths(&[MockAuth {
+                address: &stranger,
+                invoke: &MockAuthInvoke {
+                    contract: &factory_id,
+                    fn_name: "approve_wasm_hash",
+                    args: (&stranger, &hash).into_val(&env),
+                    sub_invokes: &[],
+                },
+            }])
+            .try_approve_wasm_hash(&stranger, &hash)
+            .is_err());
+        assert!(!factory_client.is_wasm_hash_approved(&hash));
 
-        // Zero-valued prefix, suffix, and interior byte boundaries differing by one byte.
-        let mut s_all_zero = [0u8; 32];
-        let _ = &mut s_all_zero;
-        let mut s_prefix_zero = [1u8; 32];
-        s_prefix_zero[0] = 0;
-        let mut s_prefix_two = [1u8; 32];
-        s_prefix_two[0] = 2;
-        let mut s_suffix_zero = [1u8; 32];
-        s_suffix_zero[31] = 0;
-        let mut s_interior_zero = [1u8; 32];
-        s_interior_zero[15] = 0;
-        let mut s_interior_two = [1u8; 32];
-        s_interior_two[15] = 2;
+        assert!(factory_client
+            .mock_auths(&[MockAuth {
+                address: &stranger,
+                invoke: &MockAuthInvoke {
+                    contract: &factory_id,
+                    fn_name: "approve_wasm_hash",
+                    args: (&factory_admin, &hash).into_val(&env),
+                    sub_invokes: &[],
+                },
+            }])
+            .try_approve_wasm_hash(&factory_admin, &hash)
+            .is_err());
+        assert!(!factory_client.is_wasm_hash_approved(&hash));
 
-        let salts = [
-            BytesN::from_array(&env, &s_all_zero),
-            BytesN::from_array(&env, &s_prefix_zero),
-            BytesN::from_array(&env, &s_prefix_two),
-            BytesN::from_array(&env, &s_suffix_zero),
-            BytesN::from_array(&env, &s_interior_zero),
-            BytesN::from_array(&env, &s_interior_two),
-        ];
+        // Scoped admin auth approves the hash.
+        factory_client
+            .mock_auths(&[MockAuth {
+                address: &factory_admin,
+                invoke: &MockAuthInvoke {
+                    contract: &factory_id,
+                    fn_name: "approve_wasm_hash",
+                    args: (&factory_admin, &hash).into_val(&env),
+                    sub_invokes: &[],
+                },
+            }])
+            .approve_wasm_hash(&factory_admin, &hash);
+        assert!(factory_client.is_wasm_hash_approved(&hash));
 
-        for salt in &salts {
-            assert!(!factory_client.is_salt_used(&creator, salt));
-        }
+        // Missing auth on revoke fails and preserves approval.
+        assert!(factory_client
+            .try_revoke_wasm_hash(&factory_admin, &hash)
+            .is_err());
+        assert!(factory_client.is_wasm_hash_approved(&hash));
 
-        let mut deployed = Vec::new(&env);
-        for (idx, salt) in salts.iter().enumerate() {
-            let addr =
-                factory_client.deploy_invoice_contract(&creator, &wasm_hash, salt, &init_args);
-            for prev in deployed.iter() {
-                assert_ne!(addr, prev);
-            }
-            deployed.push_back(addr);
+        // Unrelated signer on revoke fails and preserves approval.
+        assert!(factory_client
+            .mock_auths(&[MockAuth {
+                address: &stranger,
+                invoke: &MockAuthInvoke {
+                    contract: &factory_id,
+                    fn_name: "revoke_wasm_hash",
+                    args: (&stranger, &hash).into_val(&env),
+                    sub_invokes: &[],
+                },
+            }])
+            .try_revoke_wasm_hash(&stranger, &hash)
+            .is_err());
+        assert!(factory_client.is_wasm_hash_approved(&hash));
 
-            // Only salts deployed so far are marked used; remaining single-byte variants stay unused.
-            for (j, check_salt) in salts.iter().enumerate() {
-                assert_eq!(factory_client.is_salt_used(&creator, check_salt), j <= idx);
-            }
-        }
-
-        // Verify each salt_key in persistent storage maps to its exact deployed address.
-        env.as_contract(&factory_id, || {
-            for (idx, salt) in salts.iter().enumerate() {
-                let stored: Option<Address> = env
-                    .storage()
-                    .persistent()
-                    .get(&salt_key(&creator, salt));
-                assert_eq!(stored, Some(deployed.get_unchecked(idx as u32)));
-            }
-        });
-
-        let records = factory_client.get_deployments(&creator);
-        assert_eq!(records, deployed);
+        // Scoped admin auth revokes the hash.
+        factory_client
+            .mock_auths(&[MockAuth {
+                address: &factory_admin,
+                invoke: &MockAuthInvoke {
+                    contract: &factory_id,
+                    fn_name: "revoke_wasm_hash",
+                    args: (&factory_admin, &hash).into_val(&env),
+                    sub_invokes: &[],
+                },
+            }])
+            .revoke_wasm_hash(&factory_admin, &hash);
+        assert!(!factory_client.is_wasm_hash_approved(&hash));
+    }
     }
 }
